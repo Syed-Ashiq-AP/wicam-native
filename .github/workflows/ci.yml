@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libssl-dev libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libgtest-dev
+      - name: Install libdatachannel
+        run: |
+          git clone --depth 1 --branch v0.24.5 https://github.com/paullouisageneau/libdatachannel.git "$RUNNER_TEMP/libdatachannel"
+          git -C "$RUNNER_TEMP/libdatachannel" submodule update --init --recursive --depth 1
+          cmake -S "$RUNNER_TEMP/libdatachannel" -B "$RUNNER_TEMP/libdatachannel-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/libdatachannel-install" -DNO_TESTS=ON -DNO_EXAMPLES=ON -DNO_WEBSOCKET=ON
+          cmake --build "$RUNNER_TEMP/libdatachannel-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/libdatachannel-build"
+      - name: Configure Linux Release
+        run: cmake --preset linux-release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libdatachannel-install"
+      - name: Build Linux Release
+        run: cmake --build --preset linux-release --parallel 2
+      - name: Run full suite five times
+        shell: bash
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libdatachannel-install/lib:${{ runner.temp }}/libdatachannel-install/lib64
+        run: |
+          mkdir -p "$RUNNER_TEMP/wicam-ctest-logs"
+          failures=0
+          for run in 1 2 3 4 5; do
+            echo "=== Linux test run $run ==="
+            if ctest --preset linux-release --output-on-failure \
+                --output-log "$RUNNER_TEMP/wicam-ctest-logs/run-$run.log"; then
+              echo "Linux test run $run passed"
+            else
+              result=$?
+              echo "Linux test run $run failed (ctest exit $result)"
+              failures=$((failures + 1))
+            fi
+          done
+          echo "Five-run failure count: $failures"
+          test "$failures" -eq 0
+      - name: Upload Linux CTest logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ctest-logs
+          path: ${{ runner.temp }}/wicam-ctest-logs/
+          if-no-files-found: warn
+
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install Ninja
+        run: choco install ninja --no-progress --yes
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Join-Path $env:RUNNER_TEMP 'vcpkg'
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git $vcpkgRoot
+          git -C $vcpkgRoot fetch --depth 1 origin 5acab1a
+          git -C $vcpkgRoot checkout --detach FETCH_HEAD
+          & (Join-Path $vcpkgRoot 'bootstrap-vcpkg.bat') -disableMetrics
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Report Windows toolchain versions
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          cl.exe /Bv
+      - name: Configure Windows x64 Release
+        shell: pwsh
+        run: |
+          cmake -S . -B build/windows-ci -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DWICAM_FFMPEG_ROOT="$env:GITHUB_WORKSPACE/vcpkg_installed/x64-windows" `
+            -DWICAM_BUILD_TESTS=ON `
+            -DWICAM_BUILD_LINUX_RECEIVER=OFF `
+            -DWICAM_BUILD_WINDOWS_SENDER=ON
+      - name: Build the native sender and portable tests
+        run: cmake --build build/windows-ci --config Release --parallel 2
+      - name: Run portable Windows tests
+        run: ctest --test-dir build/windows-ci -C Release --output-on-failure
