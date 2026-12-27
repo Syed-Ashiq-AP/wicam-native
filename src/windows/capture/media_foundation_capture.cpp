@@ -168,19 +168,7 @@ public:
             return fail("selected camera is unavailable or permission was denied");
         }
 
-        ComPtr<IMFAttributes> reader_attributes;
-        if (FAILED(MFCreateAttributes(reader_attributes.ReleaseAndGetAddressOf(), 1))) {
-            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-            CoTaskMemFree(activates);
-            return fail("could not create source reader attributes");
-        }
-        if (FAILED(reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERT_TO_H264, TRUE))) {
-            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-            CoTaskMemFree(activates);
-            return fail("could not configure camera source reader");
-        }
-
-        if (FAILED(MFCreateSourceReaderFromMediaSource(source.Get(), reader_attributes.Get(),
+        if (FAILED(MFCreateSourceReaderFromMediaSource(source.Get(), nullptr,
                                                        reader_.ReleaseAndGetAddressOf()))) {
             for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
             CoTaskMemFree(activates);

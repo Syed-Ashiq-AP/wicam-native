@@ -207,7 +207,8 @@ private:
             finish_capture(com_result, false);
             return;
         }
-        const REFERENCE_TIME duration = 20 * REFTIMES_PER_MILLISEC;
+        // REFERENCE_TIME uses 100 ns units, so 10,000 units are one millisecond.
+        constexpr REFERENCE_TIME duration = 20 * 10'000;
         if (FAILED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                        duration, 0, source_format_, nullptr)) ||
             FAILED(client_->GetService(IID_PPV_ARGS(capture_.ReleaseAndGetAddressOf()))) ||
