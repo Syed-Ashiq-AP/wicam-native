@@ -89,7 +89,7 @@ int stream(const std::string& host, const std::string& code, const std::string& 
     rtc::Configuration config; config.disableAutoNegotiation = true;
     auto peer = std::make_shared<rtc::PeerConnection>(config);
     auto heartbeat = peer->createDataChannel("wicam-control");
-    std::atomic_uint64_t last_pong{0}, last_ping{0};
+    std::atomic_uint64_t last_pong{0};
     heartbeat->onOpen([&] { last_pong = now_ms(); std::cout << "heartbeat channel open\n" << std::flush; });
     heartbeat->onMessage([&](rtc::message_variant message) {
         if (const auto* value = std::get_if<std::string>(&message); value && value->starts_with("pong:")) last_pong = now_ms();
