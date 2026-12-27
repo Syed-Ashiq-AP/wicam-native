@@ -1,0 +1,41 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "linux-release",
+      "displayName": "Arch Linux Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "WICAM_BUILD_TESTS": "ON",
+        "WICAM_BUILD_LINUX_RECEIVER": "ON",
+        "WICAM_BUILD_WINDOWS_SENDER": "OFF"
+      }
+    },
+    {
+      "name": "windows-x64-sender",
+      "displayName": "Windows 11 x64 Sender",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-x64-sender",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "WICAM_BUILD_TESTS": "ON",
+        "WICAM_BUILD_LINUX_RECEIVER": "OFF",
+        "WICAM_BUILD_WINDOWS_SENDER": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux-release", "configurePreset": "linux-release" },
+    { "name": "windows-x64-sender", "configurePreset": "windows-x64-sender", "configuration": "Release" }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
