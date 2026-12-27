@@ -79,7 +79,13 @@ jobs:
         run: |
           cmake --version
           ninja --version
-          cl.exe /Bv
+          $probeSource = Join-Path $env:RUNNER_TEMP 'wicam-msvc-version.cpp'
+          $probeObject = Join-Path $env:RUNNER_TEMP 'wicam-msvc-version.obj'
+          Set-Content -Path $probeSource -Value 'int wicam_msvc_version_probe() { return 0; }' -Encoding ascii
+          & cl.exe /Bv /nologo /c $probeSource "/Fo$probeObject"
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSVC version probe failed with exit code $LASTEXITCODE"
+          }
       - name: Configure Windows x64 Release
         shell: pwsh
         run: |
