@@ -12,15 +12,12 @@ option(WICAM_ENABLE_PIPEWIRE "Build native PipeWire virtual source support when 
 
 find_package(OpenSSL REQUIRED)
 find_package(LibDataChannel CONFIG QUIET)
-find_package(PkgConfig REQUIRED)
-
-pkg_check_modules(AVCODEC REQUIRED libavcodec)
-pkg_check_modules(AVUTIL REQUIRED libavutil)
-pkg_check_modules(SWSCALE REQUIRED libswscale)
 
 add_library(wicam_core
     src/core/media_profile.cpp
     src/core/protocol.cpp
+    src/media/video_frame.cpp
+    src/media/audio_frame.cpp
     src/windows/capture/common.cpp
 )
 add_library(wicam::core ALIAS wicam_core)
@@ -44,9 +41,9 @@ if(WICAM_BUILD_TESTS)
 endif()
 
 if(WICAM_BUILD_LINUX_RECEIVER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig REQUIRED)
     find_package(Threads REQUIRED)
     find_package(LibDataChannel CONFIG REQUIRED)
-    find_package(PkgConfig REQUIRED)
 
     pkg_check_modules(AVCODEC REQUIRED libavcodec)
     pkg_check_modules(AVUTIL REQUIRED libavutil)
@@ -64,9 +61,7 @@ if(WICAM_BUILD_LINUX_RECEIVER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/linux/v4l2/v4l2_writer.cpp
         src/networking/signaling.cpp
         src/media/h264.cpp
-        src/media/video_frame.cpp
         src/media/frame_output.cpp
-        src/media/audio_frame.cpp
         src/media/audio_output.cpp
         src/media/opus.cpp
         src/linux/pipewire/pipewire_audio_source.cpp
@@ -94,7 +89,7 @@ if(WICAM_BUILD_LINUX_RECEIVER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(wicam_webrtc_tests tests/webrtc_negotiation_test.cpp)
         target_link_libraries(wicam_webrtc_tests PRIVATE wicam_linux LibDataChannel::LibDataChannel GTest::gtest_main)
         add_test(NAME wicam_webrtc_tests COMMAND wicam_webrtc_tests)
-        set_tests_properties(wicam_webrtc_tests PROPERTIES TIMEOUT 15)
+        set_tests_properties(wicam_webrtc_tests PROPERTIES TIMEOUT 15 ENVIRONMENT "WICAM_RTC_DEBUG=1")
 
         add_executable(wicam_video_output_tests tests/video_output_test.cpp)
         target_link_libraries(wicam_video_output_tests PRIVATE wicam_linux GTest::gtest_main)
@@ -110,16 +105,27 @@ endif()
 
 if(WICAM_BUILD_WINDOWS_SENDER AND CMAKE_SYSTEM_NAME STREQUAL "Windows")
     find_package(LibDataChannel CONFIG REQUIRED)
-    find_package(PkgConfig QUIET)
+    set(WICAM_FFMPEG_ROOT "" CACHE PATH "FFmpeg development package root for the Windows sender")
+    find_path(WICAM_FFMPEG_INCLUDE_DIR libavcodec/avcodec.h
+        HINTS "${WICAM_FFMPEG_ROOT}" PATH_SUFFIXES include REQUIRED)
+    foreach(component avcodec avutil swscale)
+        find_library(WICAM_${component}_LIBRARY NAMES ${component}
+            HINTS "${WICAM_FFMPEG_ROOT}" PATH_SUFFIXES lib bin REQUIRED)
+    endforeach()
 
     add_library(wicam_windows
         src/windows/capture/media_foundation_capture.cpp
         src/windows/capture/wasapi_capture.cpp
+        src/media/h264.cpp
+        src/media/opus.cpp
+        src/networking/signaling.cpp
     )
-    target_include_directories(wicam_windows PUBLIC include)
+    target_include_directories(wicam_windows PUBLIC include "${WICAM_FFMPEG_INCLUDE_DIR}")
     target_compile_features(wicam_windows PUBLIC cxx_std_20)
     target_link_libraries(wicam_windows PUBLIC wicam::core
-        mfplat mfreadwrite mf mfuuid ole32 avrt oleaut32 propsys)
+        LibDataChannel::LibDataChannel
+        "${WICAM_avcodec_LIBRARY}" "${WICAM_avutil_LIBRARY}" "${WICAM_swscale_LIBRARY}"
+        mfplat mfreadwrite mf mfuuid ole32 avrt oleaut32 propsys ksuser ws2_32)
 
     add_executable(wicam-sender src/windows/sender/main.cpp)
     target_link_libraries(wicam-sender PRIVATE wicam_windows wicam::core)

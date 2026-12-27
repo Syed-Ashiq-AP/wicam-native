@@ -19,10 +19,13 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 
 #ifdef _WIN32
 #define close_socket(fd) ::closesocket(static_cast<SOCKET>(fd))
 #define wait_for_poll(fd, timeout_ms) ::WSAPoll(&(fd), 1, (timeout_ms))
+using NativePollFd = WSAPOLLFD;
+using NativeAddressLength = int;
 static bool ws_initialized() {
     static WSADATA data{};
     static bool initialized = WSAStartup(MAKEWORD(2, 2), &data) == 0;
@@ -31,11 +34,21 @@ static bool ws_initialized() {
 #else
 #define close_socket(fd) ::close(fd)
 #define wait_for_poll(fd, timeout_ms) ::poll(&(fd), 1, (timeout_ms))
+using NativePollFd = pollfd;
+using NativeAddressLength = socklen_t;
 #endif
 
 namespace wicam::networking {
 
 namespace {
+bool invalid_socket(NativeSocket socket) { return socket == kInvalidSocket; }
+std::string socket_error_message(const char* operation) {
+#ifdef _WIN32
+    return std::string(operation) + " failed with Winsock error " + std::to_string(WSAGetLastError());
+#else
+    return std::string(operation) + " failed: " + std::strerror(errno);
+#endif
+}
 bool recv_exact(NativeSocket fd, void* output, size_t size) {
     auto* bytes = static_cast<uint8_t*>(output);
     size_t done = 0;
@@ -113,34 +126,56 @@ bool SignalingServer::start(SignalingCallback receive) {
 #endif
     receive_ = std::move(receive);
     connection_timed_out_ = false;
-    socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (socket_ < 0) return false;
+    last_error_.clear();
+    local_port_ = 0;
+    socket_ = static_cast<NativeSocket>(::socket(AF_INET, SOCK_STREAM, 0));
+    if (invalid_socket(socket_)) { last_error_ = socket_error_message("socket"); return false; }
     int reuse = 1;
+#ifdef _WIN32
+    ::setsockopt(static_cast<SOCKET>(socket_), SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#else
     ::setsockopt(socket_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(options_.port);
-    if (::bind(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) return false;
-    if (::listen(socket_, 4) < 0) return false;
+    if (::bind(static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+        last_error_ = socket_error_message("bind");
+        close_socket(socket_); socket_ = kInvalidSocket;
+        return false;
+    }
+    if (::listen(static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_), 4) < 0) {
+        last_error_ = socket_error_message("listen");
+        close_socket(socket_); socket_ = kInvalidSocket;
+        return false;
+    }
+    sockaddr_in bound{};
+    NativeAddressLength bound_size = sizeof(bound);
+    if (::getsockname(static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_),
+                      reinterpret_cast<sockaddr*>(&bound), &bound_size) == 0)
+        local_port_ = ntohs(bound.sin_port);
 
     running_ = true;
     thread_ = std::thread([this]() {
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(options_.timeout_ms);
         while (running_ && std::chrono::steady_clock::now() < deadline) {
-            pollfd accept_poll{socket_, POLLIN, 0};
+            NativePollFd accept_poll{static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_), POLLIN, 0};
             if (wait_for_poll(accept_poll, 100) <= 0) continue;
             sockaddr_in peer{};
-            socklen_t peer_size = sizeof(peer);
-            int accepted = ::accept(socket_, reinterpret_cast<sockaddr*>(&peer), &peer_size);
+            NativeAddressLength peer_size = sizeof(peer);
+            NativeSocket accepted = static_cast<NativeSocket>(::accept(
+                static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_),
+                reinterpret_cast<sockaddr*>(&peer), &peer_size));
             {
                 std::lock_guard lock(send_mutex_);
                 client_ = accepted;
             }
             break;
         }
-        if (client_ < 0) {
+        if (invalid_socket(client_)) {
             if (running_) {
                 connection_timed_out_ = true;
                 running_ = false;
@@ -149,7 +184,7 @@ bool SignalingServer::start(SignalingCallback receive) {
             return;
         }
         while (running_) {
-            pollfd input{client_, POLLIN, 0};
+            NativePollFd input{static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(client_), POLLIN, 0};
             if (wait_for_poll(input, 100) <= 0) continue;
             std::string message;
             if (!read_framed_message(client_, message)) break;
@@ -167,6 +202,9 @@ bool SignalingServer::send(const std::string& message) {
 bool SignalingServer::connection_timed_out() const {
     return connection_timed_out_;
 }
+
+std::string SignalingServer::last_error() const { return last_error_; }
+uint16_t SignalingServer::local_port() const { return local_port_; }
 
 void SignalingServer::stop() {
     running_ = false;
@@ -194,18 +232,25 @@ bool SignalingClient::connect(const std::string& host, uint16_t port, SignalingC
     if (!ws_initialized()) return false;
 #endif
     receive_ = std::move(receive);
-    socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (socket_ < 0) return false;
+    socket_ = static_cast<NativeSocket>(::socket(AF_INET, SOCK_STREAM, 0));
+    if (invalid_socket(socket_)) return false;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    if (::inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) return false;
-    if (::connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) return false;
+    if (::inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+        close_socket(socket_); socket_ = kInvalidSocket;
+        return false;
+    }
+    if (::connect(static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_),
+                  reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+        close_socket(socket_); socket_ = kInvalidSocket;
+        return false;
+    }
 
     running_ = true;
     thread_ = std::thread([this]() {
         while (running_) {
-            pollfd input{socket_, POLLIN, 0};
+            NativePollFd input{static_cast<decltype(::socket(AF_INET, SOCK_STREAM, 0))>(socket_), POLLIN, 0};
             if (wait_for_poll(input, 100) <= 0) continue;
             std::string message;
             if (!read_framed_message(socket_, message)) break;

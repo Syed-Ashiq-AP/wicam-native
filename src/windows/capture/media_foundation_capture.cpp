@@ -7,6 +7,8 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <algorithm>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -44,18 +46,44 @@ std::string from_wide(const WCHAR* value) {
     return out;
 }
 
+uint64_t qpc_now_ns() {
+    LARGE_INTEGER counter{}, frequency{};
+    if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
+        return 0;
+    return static_cast<uint64_t>((static_cast<long double>(counter.QuadPart) * 1000000000.0L) /
+                                 static_cast<long double>(frequency.QuadPart));
+}
+
 } // namespace
 
 std::vector<CaptureDevice> enumerate_video_devices() {
     std::vector<CaptureDevice> devices;
+    const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) return devices;
+    if (FAILED(MFStartup(MF_VERSION))) {
+        if (SUCCEEDED(com_result)) CoUninitialize();
+        return devices;
+    }
     ComPtr<IMFAttributes> attributes;
-    if (FAILED(MFCreateAttributes(attributes.ReleaseAndGetAddressOf(), 1))) return devices;
+    if (FAILED(MFCreateAttributes(attributes.ReleaseAndGetAddressOf(), 1))) {
+        MFShutdown();
+        if (SUCCEEDED(com_result)) CoUninitialize();
+        return devices;
+    }
     if (FAILED(attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                                   MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID))) return devices;
+                                   MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID))) {
+        MFShutdown();
+        if (SUCCEEDED(com_result)) CoUninitialize();
+        return devices;
+    }
 
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
-    if (FAILED(MFEnumDeviceSources(attributes.Get(), &activates, &count))) return devices;
+    if (FAILED(MFEnumDeviceSources(attributes.Get(), &activates, &count))) {
+        MFShutdown();
+        if (SUCCEEDED(com_result)) CoUninitialize();
+        return devices;
+    }
     for (UINT32 i = 0; i < count; ++i) {
         WCHAR* name = nullptr;
         UINT32 name_size = 0;
@@ -72,6 +100,8 @@ std::vector<CaptureDevice> enumerate_video_devices() {
         activates[i]->Release();
     }
     CoTaskMemFree(activates);
+    MFShutdown();
+    if (SUCCEEDED(com_result)) CoUninitialize();
     return devices;
 }
 
@@ -81,19 +111,24 @@ public:
 
     bool start(const CaptureOptions& options, VideoCaptureCallback callback) override {
         stop();
+        { std::lock_guard lock(error_mutex_); error_.clear(); }
+        if (options.width == 0 || options.height == 0 || options.fps == 0 ||
+            (options.width & 1) != 0 || (options.height & 1) != 0 || !callback)
+            return fail("camera width and height must be positive even values, FPS positive, and callback set");
         callback_ = std::move(callback);
         options_ = options;
-        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return fail("CoInitializeEx failed");
-        }
+        capture_epoch_ns_ = qpc_now_ns();
+        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) return fail("CoInitializeEx failed");
+        com_initialized_ = SUCCEEDED(com_result);
         if (FAILED(MFStartup(MF_VERSION))) return fail("Media Foundation startup failed");
         mf_started_ = true;
 
         ComPtr<IMFAttributes> attributes;
         if (FAILED(MFCreateAttributes(attributes.ReleaseAndGetAddressOf(), 1))) return fail("could not create Media Foundation attributes");
-        attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        if (FAILED(attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)))
+            return fail("could not configure camera enumeration");
 
         IMFActivate** activates = nullptr;
         UINT32 count = 0;
@@ -119,6 +154,11 @@ public:
                 }
             }
         }
+        if (!options.device_id.empty() && !selected) {
+            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+            CoTaskMemFree(activates);
+            return fail("requested camera device identifier was not found");
+        }
         if (!selected) selected = activates[0];
 
         ComPtr<IMFMediaSource> source;
@@ -129,8 +169,16 @@ public:
         }
 
         ComPtr<IMFAttributes> reader_attributes;
-        MFCreateAttributes(reader_attributes.ReleaseAndGetAddressOf(), 1);
-        reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERT_TO_H264, TRUE);
+        if (FAILED(MFCreateAttributes(reader_attributes.ReleaseAndGetAddressOf(), 1))) {
+            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+            CoTaskMemFree(activates);
+            return fail("could not create source reader attributes");
+        }
+        if (FAILED(reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERT_TO_H264, TRUE))) {
+            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+            CoTaskMemFree(activates);
+            return fail("could not configure camera source reader");
+        }
 
         if (FAILED(MFCreateSourceReaderFromMediaSource(source.Get(), reader_attributes.Get(),
                                                        reader_.ReleaseAndGetAddressOf()))) {
@@ -140,20 +188,38 @@ public:
         }
 
         ComPtr<IMFMediaType> media_type;
-        MFCreateMediaType(media_type.ReleaseAndGetAddressOf());
-        media_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        media_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        MFSetAttributeSize(media_type.Get(), MF_MT_FRAME_SIZE, options.width, options.height);
-        MFSetAttributeRatio(media_type.Get(), MF_MT_FRAME_RATE, options.fps, 1);
+        if (FAILED(MFCreateMediaType(media_type.ReleaseAndGetAddressOf())) ||
+            FAILED(media_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
+            FAILED(media_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12)) ||
+            FAILED(MFSetAttributeSize(media_type.Get(), MF_MT_FRAME_SIZE, options.width, options.height)) ||
+            FAILED(MFSetAttributeRatio(media_type.Get(), MF_MT_FRAME_RATE, options.fps, 1))) {
+            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+            CoTaskMemFree(activates);
+            return fail("could not construct the requested NV12 camera media type");
+        }
         if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                                                nullptr, media_type.Get()))) {
             for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
             CoTaskMemFree(activates);
-            return fail("camera does not support 1280x720 30 FPS NV12 capture");
+            return fail("camera cannot negotiate the requested dimensions, frame rate, and NV12 format");
         }
 
         for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
         CoTaskMemFree(activates);
+
+        ComPtr<IMFMediaType> negotiated_type;
+        if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                                negotiated_type.ReleaseAndGetAddressOf())))
+            return fail("could not read negotiated camera media type");
+        LONG negotiated_stride = 0;
+        UINT32 stride_attribute = 0;
+        if (SUCCEEDED(negotiated_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_attribute)))
+            negotiated_stride = static_cast<LONG>(stride_attribute);
+        else if (FAILED(MFGetStrideForBitmapInfoHeader(MFVideoFormat_NV12.Data1,
+                                                       options.width, &negotiated_stride)))
+            return fail("camera did not report a usable NV12 frame stride");
+        if (negotiated_stride <= 0) return fail("camera reported an unsupported negative NV12 frame stride");
+        y_stride_ = negotiated_stride;
 
         running_.store(true);
         thread_ = std::thread(&MediaFoundationVideoCapture::capture_loop, this);
@@ -162,12 +228,14 @@ public:
 
     void stop() override {
         running_.store(false);
+        if (reader_) reader_->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
         if (thread_.joinable()) thread_.join();
         reader_.Reset();
         if (mf_started_) {
             MFShutdown();
             mf_started_ = false;
         }
+        if (com_initialized_) { CoUninitialize(); com_initialized_ = false; }
     }
 
     bool is_running() const override { return running_.load(); }
@@ -185,6 +253,12 @@ private:
     }
 
     void capture_loop() {
+        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
+            fail("capture thread COM initialization failed");
+            running_.store(false);
+            return;
+        }
         SwsContext* converter = nullptr;
         while (running_.load()) {
             DWORD stream_flags = 0;
@@ -195,6 +269,16 @@ private:
                                              sample.ReleaseAndGetAddressOf());
             if (FAILED(hr)) {
                 fail("Media Foundation camera read failed");
+                running_.store(false);
+                break;
+            }
+            if (stream_flags & MF_SOURCE_READERF_ERROR) {
+                fail("Media Foundation reported a fatal camera reader error");
+                running_.store(false);
+                break;
+            }
+            if (stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                fail("camera capture format changed; restart capture to renegotiate the frame type");
                 running_.store(false);
                 break;
             }
@@ -212,14 +296,15 @@ private:
             DWORD current_length = 0;
             if (FAILED(buffer->Lock(&data, &max_length, &current_length))) continue;
 
-            LONG y_stride = 0;
-            if (FAILED(MFGetStrideForBitmapInfoHeader(MFVideoFormat_NV12.Data1,
-                                                      options_.width, &y_stride))) {
-                buffer->Unlock();
-                continue;
-            }
-            y_stride = y_stride < 0 ? -y_stride : y_stride;
+            const LONG y_stride = y_stride_;
             const int uv_stride = y_stride;
+            const uint64_t required_bytes = static_cast<uint64_t>(y_stride) * options_.height * 3 / 2;
+            if (current_length < required_bytes) {
+                buffer->Unlock();
+                fail("camera returned a truncated NV12 frame buffer");
+                running_.store(false);
+                break;
+            }
 
             converter = sws_getCachedContext(converter,
                 static_cast<int>(options_.width), static_cast<int>(options_.height), AV_PIX_FMT_NV12,
@@ -249,16 +334,20 @@ private:
                                              owner->data() + static_cast<size_t>(y_stride) * options_.height,
                                              nullptr, nullptr};
             int source_strides[4]{static_cast<int>(y_stride), static_cast<int>(uv_stride), 0, 0};
-            sws_scale(converter, source_planes, source_strides, 0,
-                      static_cast<int>(options_.height), destination_planes, destination_strides);
+            if (sws_scale(converter, source_planes, source_strides, 0,
+                          static_cast<int>(options_.height), destination_planes, destination_strides) <= 0) {
+                fail("NV12-to-YUV420P frame conversion failed");
+                running_.store(false);
+                break;
+            }
 
             wicam::media::VideoFrame frame;
             frame.width = options_.width;
             frame.height = options_.height;
             frame.pixel_format = wicam::media::PixelFormat::Yuv420p;
             frame.timestamp_ns = timestamp >= 0
-                ? static_cast<uint64_t>(timestamp) * 100ULL
-                : 0;
+                ? capture_epoch_ns_ + static_cast<uint64_t>(timestamp) * 100ULL
+                : capture_epoch_ns_;
             frame.owner = yuv_owner;
             frame.planes = {{
                 {y_data, static_cast<int32_t>(options_.width), options_.width, options_.height},
@@ -268,6 +357,7 @@ private:
             if (frame.valid()) callback_(std::move(frame));
         }
         if (converter) sws_freeContext(converter);
+        if (SUCCEEDED(com_result)) CoUninitialize();
     }
 
     CaptureOptions options_;
@@ -277,7 +367,10 @@ private:
     std::thread thread_;
     mutable std::mutex error_mutex_;
     std::string error_;
+    uint64_t capture_epoch_ns_{0};
+    LONG y_stride_{0};
     bool mf_started_{false};
+    bool com_initialized_{false};
 };
 
 std::unique_ptr<VideoCapture> create_media_foundation_capture() {

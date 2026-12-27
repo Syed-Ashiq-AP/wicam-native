@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -54,6 +55,12 @@ public:
 
 std::vector<CaptureDevice> enumerate_video_devices();
 std::vector<CaptureDevice> enumerate_audio_devices();
+std::unique_ptr<VideoCapture> create_media_foundation_capture();
+std::unique_ptr<AudioCapture> create_wasapi_capture();
+wicam::media::AudioFrame convert_audio_samples(const float* samples, uint32_t frame_count,
+                                               uint32_t source_rate, uint16_t source_channels,
+                                               uint32_t target_rate, uint16_t target_channels,
+                                               uint64_t timestamp_ns);
 std::optional<CaptureDevice> select_device(const std::vector<CaptureDevice>& devices,
                                            std::string_view id);
 

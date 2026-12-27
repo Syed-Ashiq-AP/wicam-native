@@ -13,7 +13,9 @@ The UDP discovery service is LAN-only and responds only with a receiver name, st
 
 ## Current implementation
 
-Implemented and built: shared media profiles, protocol validation, HMAC pairing proofs, TCP framed signaling transport, UDP discovery responder, FFmpeg H.264 encode/decode, libdatachannel media transport, owned decoded YUV420P frame views, stride-aware YUYV conversion, V4L2 writer, bounded asynchronous frame output, and systemd packaging. The demo uses a five-second WebRTC data-channel heartbeat to detect remote loss independently of local shutdown.
+Implemented and built on Linux: shared media profiles, protocol validation, HMAC pairing response proofs, TCP framed signaling transport, UDP discovery responder, FFmpeg H.264 encode/decode, libdatachannel media transport, owned decoded YUV420P frame views, stride-aware YUYV conversion, V4L2 writer, bounded asynchronous frame output, and systemd packaging. The demo uses a five-second WebRTC data-channel heartbeat to detect remote loss independently of local shutdown. The current six-digit pairing code travels in cleartext on TCP; see [protocol.md](protocol.md) for its limits.
+
+The Windows sender source now connects Media Foundation and WASAPI capture to the shared encoders and signaling lifecycle. It has not been built or run on Windows 11 in this workspace.
 
 Confirmed on localhost: SDP/ICE negotiation, connected H.264 and Opus tracks, RTP receive, 1280x720 H.264 decoding, 48 kHz mono/stereo Opus decoding, and frame delivery through conversion/async-output paths. A native PipeWire `Audio/Source` named `wicam_microphone` is implemented and successfully linked to `pw-record` for PCM capture. A live 96,000-sample F32 capture measured peak -13.43 dB and RMS -17.46 dB. The current host has only a UVC capture device and no v4l2loopback module/device, so writes to a real virtual camera and browser consumption have not been tested. The production `wicam-receiver` executable still runs discovery only; media output currently uses `wicam-webrtc-demo`.
 

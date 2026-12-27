@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -12,6 +14,7 @@
 using namespace std::chrono_literals;
 
 TEST(WebRtcNegotiation, AppliesOneOfferAndOneAnswer) {
+    if (std::getenv("WICAM_RTC_DEBUG")) rtc::InitLogger(rtc::LogLevel::Debug);
     rtc::Configuration configuration;
     configuration.disableAutoNegotiation = true;
     auto sender = std::make_shared<rtc::PeerConnection>(configuration);
@@ -27,6 +30,8 @@ TEST(WebRtcNegotiation, AppliesOneOfferAndOneAnswer) {
 
     std::atomic_uint offers{0};
     std::atomic_uint answers{0};
+    std::atomic_uint sender_candidate_count{0};
+    std::atomic_uint receiver_candidate_count{0};
     std::atomic_bool receiver_offer_applied{false};
     std::atomic_bool sender_answer_applied{false};
     std::mutex candidate_mutex;
@@ -69,7 +74,8 @@ TEST(WebRtcNegotiation, AppliesOneOfferAndOneAnswer) {
     receiver->onLocalDescription([&](rtc::Description description) {
         ASSERT_EQ(description.type(), rtc::Description::Type::Answer);
         ++answers;
-        EXPECT_EQ(receiver->signalingState(), rtc::PeerConnection::SignalingState::Stable);
+        // libdatachannel dispatches this callback before setLocalDescription's final
+        // stable-state notification. The stable state is asserted after connectivity below.
         sender->setRemoteDescription(description);
         std::vector<rtc::Candidate> queued;
         {
@@ -98,6 +104,7 @@ TEST(WebRtcNegotiation, AppliesOneOfferAndOneAnswer) {
     });
 
     sender->onLocalCandidate([&](rtc::Candidate candidate) {
+        ++sender_candidate_count;
         bool apply = false;
         {
             std::lock_guard lock(candidate_mutex);
@@ -107,6 +114,7 @@ TEST(WebRtcNegotiation, AppliesOneOfferAndOneAnswer) {
         if (apply) receiver->addRemoteCandidate(std::move(candidate));
     });
     receiver->onLocalCandidate([&](rtc::Candidate candidate) {
+        ++receiver_candidate_count;
         bool apply = false;
         {
             std::lock_guard lock(candidate_mutex);
@@ -116,14 +124,27 @@ TEST(WebRtcNegotiation, AppliesOneOfferAndOneAnswer) {
         if (apply) sender->addRemoteCandidate(std::move(candidate));
     });
 
-    sender->setLocalDescription(rtc::Description::Type::Offer);
+    try {
+        sender->setLocalDescription(rtc::Description::Type::Offer);
+    } catch (const std::exception& error) {
+        sender->resetCallbacks();
+        receiver->resetCallbacks();
+        sender->close();
+        receiver->close();
+        FAIL() << "setLocalDescription(Offer) failed during ICE gathering: " << error.what()
+               << "; sender_candidates=" << sender_candidate_count.load()
+               << "; receiver_candidates=" << receiver_candidate_count.load()
+               << "; default libdatachannel ICE bind policy was used";
+        return;
+    }
 
     {
         std::unique_lock lock(candidate_mutex);
         const bool connected = connected_cv.wait_for(lock, 8s, [&] {
             return sender_connected && receiver_connected && sender_track_open && receiver_track_open;
         });
-        EXPECT_TRUE(connected);
+        EXPECT_TRUE(connected) << "sender_candidates=" << sender_candidate_count.load()
+                               << " receiver_candidates=" << receiver_candidate_count.load();
     }
 
     EXPECT_EQ(offers.load(), 1u);
@@ -158,12 +179,14 @@ TEST(WebRtcNegotiation, RejectsMalformedRemoteSdp) {
 
 TEST(Signaling, ReportsConnectionTimeout) {
     wicam::networking::SignalingServer server({0, 50});
-    ASSERT_TRUE(server.start([](const std::string&) {}));
+    ASSERT_TRUE(server.start([](const std::string&) {})) << server.last_error();
+    ASSERT_NE(server.local_port(), 0u) << "listener did not receive an ephemeral port";
 
     const auto deadline = std::chrono::steady_clock::now() + 1s;
     while (!server.connection_timed_out() && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::yield();
+        std::this_thread::sleep_for(1ms);
 
-    EXPECT_TRUE(server.connection_timed_out());
+    const bool timed_out = server.connection_timed_out();
     server.stop();
+    EXPECT_TRUE(timed_out) << "listener did not report timeout before the test deadline";
 }

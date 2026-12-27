@@ -36,6 +36,12 @@
       "name": "linux-release",
       "configurePreset": "linux-release",
       "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-x64-sender",
+      "configurePreset": "windows-x64-sender",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
     }
   ]
 }

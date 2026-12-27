@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -220,6 +221,11 @@ int run_receiver(const std::string& output_device, bool pipewire_output, bool st
     std::atomic_bool offer_processed{false};
     std::mutex candidate_mutex;
     std::vector<rtc::Candidate> pending_candidates;
+    wicam::protocol::PairingAttemptPolicy pairing_policy(5, 60s);
+    std::set<std::string> seen_nonces;
+    std::string active_session;
+    auto session_expires = std::chrono::steady_clock::time_point{};
+    const char* configured_pairing_code = std::getenv("WICAM_PAIRING_CODE");
 
     auto receive = [&](const std::string& message) {
         auto parsed = wicam::protocol::parse_signaling_message(message);
@@ -228,15 +234,34 @@ int run_receiver(const std::string& output_device, bool pipewire_output, bool st
             return;
         }
         if (parsed->type == "PAIR_REQUEST") {
-            const std::string pair_code = "123456";
-            if (!wicam::protocol::validate_pairing_code(pair_code)) return;
+            const auto attempt = pairing_policy.record_attempt();
+            if (!attempt.accepted || !configured_pairing_code ||
+                !wicam::protocol::validate_pairing_code(configured_pairing_code) ||
+                !wicam::protocol::validate_nonce(parsed->nonce) ||
+                !seen_nonces.insert(parsed->nonce).second ||
+                !wicam::protocol::constant_time_equal(parsed->pairing_code, configured_pairing_code)) {
+                std::cerr << "role=receiver pairing_rejected remaining_attempts="
+                          << attempt.remaining_attempts << '\n' << std::flush;
+                signaling.send(wicam::protocol::make_pair_response(
+                    receiver_id(), parsed->sender_id, parsed->nonce, "", "", false));
+                return;
+            }
             const std::string pairing = wicam::protocol::make_pairing_proof(
-                pair_code, parsed->nonce, parsed->sender_id, receiver_id());
-            const std::string session = "123e4567-e89b-12d3-a456-426614174001";
+                configured_pairing_code, parsed->nonce, parsed->sender_id, receiver_id());
+            auto generated_session = wicam::protocol::generate_secure_nonce();
+            if (!generated_session) return;
+            const std::string session = *generated_session;
+            active_session = session;
+            session_expires = std::chrono::steady_clock::now() + 10min;
             const std::string proof = wicam::protocol::make_session_proof(pairing, session, parsed->nonce);
             signaling.send(wicam::protocol::make_pair_response(
                 receiver_id(), parsed->sender_id, parsed->nonce, session, proof, true));
         } else if (parsed->type == "SDP_OFFER") {
+            if (parsed->session_id != active_session ||
+                std::chrono::steady_clock::now() >= session_expires) {
+                std::cerr << "role=receiver signaling_rejected=invalid-or-expired-session\n";
+                return;
+            }
             bool expected = false;
             if (!offer_processed.compare_exchange_strong(expected, true)) {
                 std::cerr << "role=receiver negotiation_error=duplicate-offer\n";
@@ -288,6 +313,8 @@ int run_receiver(const std::string& output_device, bool pipewire_output, bool st
                 return;
             }
         } else if (parsed->type == "ICE_CANDIDATE") {
+            if (parsed->session_id != active_session ||
+                std::chrono::steady_clock::now() >= session_expires) return;
             try {
                 rtc::Candidate candidate(parsed->candidate, parsed->sdp_mid);
                 bool add_now = false;
@@ -374,6 +401,13 @@ int run_receiver(const std::string& output_device, bool pipewire_output, bool st
 
 int run_sender(const std::string& host, bool stereo_audio) {
     wicam::networking::SignalingClient signaling(30000);
+    auto generated_nonce = wicam::protocol::generate_secure_nonce();
+    if (!generated_nonce) {
+        std::cerr << "secure pairing nonce generation failed\n";
+        return 1;
+    }
+    const std::string pairing_nonce = *generated_nonce;
+    std::string active_session;
     std::shared_ptr<rtc::PeerConnection> peer;
     std::shared_ptr<rtc::Track> track;
     wicam::media::H264Encoder encoder(1280, 720, 30);
@@ -449,20 +483,19 @@ int run_sender(const std::string& host, bool stereo_audio) {
             std::cerr << "role=sender negotiation_error=unexpected-local-sdp-type\n";
             return;
         }
-        const std::string session = "123e4567-e89b-12d3-a456-426614174001";
         signaling.send(wicam::protocol::make_signaling_offer(
-            session, "sender-123", receiver_id(), std::string(description)));
+            active_session, "sender-123", receiver_id(), std::string(description)));
         std::cout << "role=sender message=SDP_OFFER direction=TX\n" << std::flush;
     });
     peer->onLocalCandidate([&](rtc::Candidate candidate) {
         std::cout << "role=sender message=ICE_CANDIDATE direction=TX mid="
               << candidate.mid() << '\n' << std::flush;
-        const std::string session = "123e4567-e89b-12d3-a456-426614174001";
         signaling.send(wicam::protocol::make_ice_candidate(
-            session, "sender-123", std::string(candidate), candidate.mid()));
+            active_session, "sender-123", std::string(candidate), candidate.mid()));
     });
 
     std::atomic_bool paired{false};
+    std::atomic_bool pairing_failed{false};
     std::atomic_bool answer_received{false};
     bool remote_answer_applied = false;
     std::mutex candidate_mutex;
@@ -471,19 +504,34 @@ int run_sender(const std::string& host, bool stereo_audio) {
         auto parsed = wicam::protocol::parse_signaling_message(message);
         if (!parsed) return;
         if (parsed->type == "PAIR_ACCEPT") {
+            if (parsed->nonce != pairing_nonce || parsed->sender_id != "sender-123" ||
+                parsed->receiver_id != receiver_id() || parsed->session_id.empty()) {
+                std::cerr << "pairing response identity or nonce mismatch\n";
+                pairing_failed = true;
+                return;
+            }
             const std::string pairing = wicam::protocol::make_pairing_proof(
                 "123456", parsed->nonce, parsed->sender_id, parsed->receiver_id);
             const std::string proof = wicam::protocol::make_session_proof(
                 pairing, parsed->session_id, parsed->nonce);
             if (!wicam::protocol::constant_time_equal(proof, parsed->proof)) {
                 std::cerr << "pairing proof rejected\n";
+                pairing_failed = true;
                 return;
             }
+            active_session = parsed->session_id;
             paired = true;
             log_sdp("sender", "setLocalDescription-before", *peer, "offer");
             peer->setLocalDescription(rtc::Description::Type::Offer);
             log_sdp("sender", "setLocalDescription-after", *peer, "offer");
+        } else if (parsed->type == "PAIR_REJECT" || parsed->type == "SIGNAL_ERROR") {
+            std::cerr << "receiver rejected pairing or signaling request\n";
+            pairing_failed = true;
         } else if (parsed->type == "SDP_ANSWER") {
+            if (parsed->session_id != active_session) {
+                std::cerr << "role=sender signaling_rejected=wrong-session\n";
+                return;
+            }
             bool expected = false;
             if (!answer_received.compare_exchange_strong(expected, true)) {
                 std::cerr << "role=sender negotiation_error=duplicate-answer\n";
@@ -512,6 +560,7 @@ int run_sender(const std::string& host, bool stereo_audio) {
                 std::cerr << "role=sender invalid_remote_answer error=" << error.what() << '\n';
             }
         } else if (parsed->type == "ICE_CANDIDATE") {
+            if (parsed->session_id != active_session) return;
             try {
                 rtc::Candidate candidate(parsed->candidate, parsed->sdp_mid);
                 bool add_now = false;
@@ -539,10 +588,15 @@ int run_sender(const std::string& host, bool stereo_audio) {
         return 1;
     }
 
-    const std::string nonce = "nonce-sender-123";
-    signaling.send(wicam::protocol::make_pair_request("sender-123", "123456", nonce));
+    signaling.send(wicam::protocol::make_pair_request("sender-123", "123456", pairing_nonce));
 
-    while (!paired && !stopped) std::this_thread::sleep_for(10ms);
+    while (!paired && !pairing_failed && !stopped) std::this_thread::sleep_for(10ms);
+    if (!paired) {
+        signaling.close();
+        peer->resetCallbacks();
+        peer->close();
+        return 1;
+    }
     std::atomic_uint64_t audio_packets_sent{0};
     std::jthread audio_sender([&, audio_track](std::stop_token stop_token) {
         auto next_frame_time = std::chrono::steady_clock::now();

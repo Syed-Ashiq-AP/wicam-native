@@ -106,6 +106,49 @@ TEST(CaptureInterface, StableIdAndDefaultFallback) {
     EXPECT_EQ(only->id, "id-only");
 }
 
+TEST(CaptureConversion, ResamplesAndDownmixesOwnedPcm) {
+    wicam::media::AudioFrame converted;
+    {
+        const float source[]{1.0f, -1.0f, 0.5f, 0.5f};
+        converted = wicam::windows::convert_audio_samples(source, 2, 24000, 2, 48000, 1,
+                                                           987654321ULL);
+    }
+    ASSERT_TRUE(converted.valid());
+    EXPECT_EQ(converted.frame_count, 4u);
+    EXPECT_EQ(converted.timestamp_ns, 987654321ULL);
+    ASSERT_EQ(converted.samples->size(), 4u);
+    EXPECT_FLOAT_EQ((*converted.samples)[0], 0.0f);
+    EXPECT_FLOAT_EQ((*converted.samples)[1], 0.25f);
+    EXPECT_FLOAT_EQ((*converted.samples)[2], 0.5f);
+    EXPECT_FLOAT_EQ((*converted.samples)[3], 0.5f);
+}
+
+TEST(CaptureConversion, PreservesCaptureTimestampProgression) {
+    const float samples[960]{};
+    const auto first = wicam::windows::convert_audio_samples(samples, 960, 48000, 1, 48000, 1,
+                                                              1000000000ULL);
+    const auto second = wicam::windows::convert_audio_samples(samples, 960, 48000, 1, 48000, 1,
+                                                               1020000000ULL);
+    ASSERT_TRUE(first.valid());
+    ASSERT_TRUE(second.valid());
+    EXPECT_EQ(second.timestamp_ns - first.timestamp_ns, 20000000ULL);
+}
+
+TEST(CaptureConversion, VideoBufferOwnerKeepsPlaneAlive) {
+    wicam::media::VideoFrame frame;
+    {
+        auto storage = std::make_shared<std::vector<uint8_t>>(6, 42);
+        frame.width = 2;
+        frame.height = 2;
+        frame.owner = storage;
+        frame.planes = {{{storage->data(), 2, 2, 2},
+                         {storage->data() + 4, 1, 1, 1},
+                         {storage->data() + 5, 1, 1, 1}}};
+    }
+    ASSERT_TRUE(frame.valid());
+    EXPECT_EQ(frame.planes[0].data[0], 42);
+}
+
 TEST(Protocol, StableDeviceSelection) {
     wicam::protocol::make_discovery_request("sender-123");
     auto message = wicam::protocol::make_discovery_request("sender-123");

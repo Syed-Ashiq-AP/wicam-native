@@ -29,6 +29,8 @@ public:
     bool start(SignalingCallback receive);
     bool send(const std::string& message);
     bool connection_timed_out() const;
+    std::string last_error() const;
+    uint16_t local_port() const;
     void stop();
 
 private:
@@ -40,6 +42,8 @@ private:
     std::atomic_bool connection_timed_out_{false};
     std::mutex send_mutex_;
     std::thread thread_;
+    std::string last_error_;
+    uint16_t local_port_{0};
 };
 
 class SignalingClient {

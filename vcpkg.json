@@ -1,0 +1,17 @@
+{
+  "name": "wicam-native",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "gtest",
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": ["avcodec", "openh264", "opus", "swscale"]
+    },
+    {
+      "name": "libdatachannel",
+      "features": ["srtp"]
+    },
+    "openssl"
+  ]
+}
